@@ -27,9 +27,12 @@ describe('ConfigService', () => {
 
       expect(config.executablePath).toBe('dscli');
       expect(config.model).toBe('deepseek-v4-flash');
-      expect(config.agentName).toBe('Galileo');
+      // agentName 不再硬编码默认值（如 'Galileo'）— 留空表示未配置，
+      // 由 ChatPanel 从项目分配表解析维护者名
+      expect(config.agentName).toBe('');
       expect(config.streaming).toBe(true);
     });
+
 
     it('should return user-configured values', () => {
       mockGet.mockImplementation((key: string) => {
@@ -48,6 +51,17 @@ describe('ConfigService', () => {
       expect(config.agentName).toBe('DeepSeek');
       expect(config.streaming).toBe(false);
     });
+
+    it('should treat explicit empty agentName as not configured', () => {
+      mockGet.mockImplementation((key: string) => {
+        if (key === 'agentName') return '';
+        return undefined;
+      });
+
+      const service = new ConfigService();
+      expect(service.getConfig().agentName).toBe('');
+    });
+
 
     it('should return a defensive copy (mutations do not affect internal state)', () => {
       mockGet.mockReturnValue(undefined);
