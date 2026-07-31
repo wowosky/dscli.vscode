@@ -236,6 +236,7 @@ export class DscliExtension {
         message += `• dscli: Open Chat - 打开当前项目的聊天面板\n`;
         message += `• dscli: Open Chat for Folder - 为指定目录打开聊天面板\n`;
         message += `• dscli: List Chats - 列出并切换活跃面板\n`;
+        message += `• dscli: Send Context - 发送代码上下文到聊天面板\n`;
         message += `• dscli: Set API Key - 配置 API Key\n`;
         message += `• dscli: Check System Status - 本页面\n`;
         message += `• dscli: Emergency Kill All - 紧急终止所有 dscli 进程 (核选项)\n`;
@@ -322,6 +323,70 @@ export class DscliExtension {
     }
 
     /**
+     * 📎 发送代码上下文（当前选择或整个文件）到聊天面板。
+     *
+     * 与 analyzeFile 的区别：
+     *   - analyzeFile: "请分析以下代码" — AI 应当回答案分析
+     *   - sendContext:  📎 标记 — AI 作为上下文理解，不强制分析
+     *
+     * 支持：
+     *   - 选中文本时发送选中部分 + 行号范围
+     *   - 无选中时发送整个文件 + 总行数
+     *   - 自动注入到当前项目的聊天面板
+     *   - 快捷键 Alt+L（macOS: Option+L）在编辑器中快速发送
+     */
+    public async sendContext(): Promise<void> {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor) {
+            vscode.window.showWarningMessage('没有打开的文件，无法发送上下文');
+            return;
+        }
+
+        const document = editor.document;
+        const selection = editor.selection;
+        const hasSelection = !selection.isEmpty;
+
+        let content: string;
+        let lineRange: string;
+
+        if (hasSelection) {
+            content = document.getText(selection);
+            const startLine = selection.start.line + 1; // VS Code uses 0-based lines
+            const endLine = selection.end.line + 1;
+            lineRange = startLine === endLine ? `L${startLine}` : `L${startLine}-${endLine}`;
+        } else {
+            content = document.getText();
+            lineRange = `L1-${document.lineCount}`;
+        }
+
+        // 截断超大文件
+        const MAX_LENGTH = 8000;
+        if (content.length > MAX_LENGTH) {
+            content = content.slice(0, MAX_LENGTH) + '\n// ... (truncated)';
+        }
+
+        const panel = await this.chatPanelManager.getOrCreateForActiveEditor();
+
+        const contextMessage = [
+            `📎 **上下文 — ${path.basename(document.fileName)}**`,
+            `\`${document.fileName}:${lineRange}\``,
+            `语言: ${document.languageId}`,
+            '',
+            '```' + document.languageId,
+            content,
+            '```',
+        ].join('\n');
+
+        panel.sendUserMessage(contextMessage);
+        logger.info('📎 发送上下文到聊天面板', {
+            file: document.fileName,
+            lineRange,
+            hasSelection,
+            length: content.length,
+        });
+    }
+
+    /**
      * 清理资源
      */
     public async dispose(): Promise<void> {
@@ -349,6 +414,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<DscliE
             vscode.commands.registerCommand('dscli.openChatForFolder', () => extension.openChatForFolder()),
             vscode.commands.registerCommand('dscli.listChats', () => extension.listChats()),
             vscode.commands.registerCommand('dscli.analyzeFile', () => extension.analyzeCurrentFile()),
+            vscode.commands.registerCommand('dscli.sendContext', () => extension.sendContext()),
             vscode.commands.registerCommand('dscli.setApiKey', () => extension.setApiKey()),
             vscode.commands.registerCommand('dscli.checkStatus', () => extension.checkStatus()),
             vscode.commands.registerCommand('dscli.clearHistory', () => extension.clearHistory()),
