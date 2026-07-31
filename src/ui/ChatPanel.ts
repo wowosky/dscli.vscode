@@ -27,10 +27,44 @@ export interface ChatMessage {
     isError?: boolean;
 }
 
+/**
+ * 从 `dscli project list` 输出中解析当前项目（带 → 标记的行）的维护者名。
+ * 维护者格式：中文名(EnglishName, ID)；无分配时返回空字符串。
+ */
+export function parseMaintainerFromProjectList(stdout: string): string {
+    // 当前项目行带 → 标记（dscli 在 cwd 下运行时保证该行存在）
+    const line = stdout.split('\n').find(l => l.includes('→'));
+    if (!line) {
+        return '';
+    }
+    // 匹配 "名字(EnglishName, ID)" — 取最后一个符合格式的括号组
+    const regex = /\(([^,()]+), (\d+)\)/g;
+    let m: RegExpExecArray | null;
+    let last: RegExpExecArray | null = null;
+    while ((m = regex.exec(line)) !== null) {
+        last = m;
+    }
+    if (!last) {
+        return '';
+    }
+    // 优先取括号前紧邻的中文名；没有则用英文名
+    const before = line.slice(0, last.index);
+    const cn = before.match(/([\u4e00-\u9fff]+)\s*$/);
+    return cn ? cn[1] : last[1];
+}
+
 // ---------------------------------------------------------------------------
 export class ChatPanel {
-    // 每次分页加载的消息条数
+    // 历史消息 UI 每页展示条数
     private static readonly HISTORY_PAGE_SIZE = 20;
+    // 首次加载的最近消息窗口（有界，避免超大历史一次性拉取导致 maxBuffer 溢出）
+    private static readonly HISTORY_INITIAL_SIZE = 50;
+    // 单次请求窗口上限（20000 条 × ~3KB ≈ 60MB，远低于 200MB maxBuffer）
+    private static readonly HISTORY_MAX_SIZE = 20000;
+    // execFile stdout 缓冲上限（容纳最大窗口 + JSON 转义膨胀）
+    private static readonly HISTORY_MAX_BUFFER = 200 * 1024 * 1024;
+    // 历史加载超时
+    private static readonly HISTORY_TIMEOUT = 30000;
 
     // 依赖注入
     private panel: vscode.WebviewPanel | null = null;
@@ -46,8 +80,11 @@ export class ChatPanel {
     private isInterrupted = false;
 
     // 历史消息分页
-    private allHistoryMessages: ChatMessage[] = [];   // 从 dscli 加载的完整历史
+    private allHistoryMessages: ChatMessage[] = [];   // 已从 dscli 加载的历史（升序：旧→新）
     private historyEndIdx = 0;                         // 已展示的消息数（从末尾计数）
+    private currentHistorySize = 0;                    // 已请求的最大 histsize 窗口
+    private hasMoreInDscli = false;                    // dscli 中是否还有比当前窗口更早的消息
+    private isLoadingMoreHistory = false;              // 加载更多进行中（防并发）
 
     // 流式输出缓冲
     private streamBuffer = '';
@@ -137,15 +174,20 @@ export class ChatPanel {
             this.broadcastCwd();
 
             // 从 dscli 数据库加载当前项目的聊天历史
-            const hasHistory = await this.loadHistoryFromDscli();
+            const historyResult = await this.loadHistoryFromDscli();
 
-            // 只有首次使用（无历史记录）时才显示欢迎消息
-            if (!hasHistory) {
+            // 只有确认为空历史时才显示欢迎消息；
+            // 加载失败时已显示错误提示，避免用户误以为历史丢失
+            if (historyResult === 'empty') {
                 const hasApiKey = !!(await this.secretService.getApiKey());
-                const agentName = this.configService.getConfig().agentName;
+                // 名字解析优先级：VS Code 配置 agentName > 项目维护者名（dscli project list）
+                const configuredName = this.configService.getConfig().agentName;
+                const agentName = configuredName || await this.resolveMaintainerName();
 
                 // 方案 D: 显示 agent name + 项目信息 + API Key 提示
-                let welcome = `👋 你好！我是 **${agentName}**，你的 AI 搭档 🤝`;
+                let welcome = agentName
+                    ? `👋 你好！我是 **${agentName}**，你的 AI 搭档 🤝`
+                    : `👋 你好！我是你的 AI 搭档 🤝`;
                 if (this._projectName) {
                     welcome += `\n当前在项目 **${this._projectName}** 工作`;
                 }
@@ -177,82 +219,37 @@ export class ChatPanel {
 
     /**
      * 从 dscli 数据库加载当前项目的聊天历史记录。
-     * 使用分页策略：全部加载到内存，但只展示最后 N 条。
-     * @returns 如果加载到有效消息则返回 true，否则返回 false
+     *
+     * 采用有界窗口策略：首次只请求最近 HISTORY_INITIAL_SIZE 条，
+     * 用户向上滚动时按需扩大窗口（翻倍请求，见 handleLoadMoreHistory），
+     * 避免超大历史（数万条消息、>50MB）一次性拉取导致 maxBuffer 溢出。
+     *
+     * @returns 'loaded' — 有历史且已展示；'empty' — 确认为空历史；'error' — 加载失败
      */
-    private async loadHistoryFromDscli(): Promise<boolean> {
-        const executablePath = this.configService.getConfig().executablePath;
-
+    private async loadHistoryFromDscli(): Promise<'loaded' | 'empty' | 'error'> {
         try {
-            const stdout = await new Promise<string>((resolve, reject) => {
-                child_process.execFile(
-                    executablePath,
-                    ['history', 'list', '--json', '--histsize', '100000'],
-                    {
-                        cwd: this._cwd,
-                        maxBuffer: 50 * 1024 * 1024,
-                        timeout: 15000,
-                    },
-                    (error, stdout, _stderr) => {
-                        if (error) {
-                            reject(error);
-                            return;
-                        }
-                        resolve(stdout);
-                    },
-                );
-            });
-
-            const rawMessages = JSON.parse(stdout) as Array<{
-                id: number;
-                role: string;
-                content: string;
-                reasoning_content?: string;
-                tool_call_id?: string;
-                created_at: string;
-            }>;
-
-            // 解析并过滤所有消息，存入 allHistoryMessages
-            const all: ChatMessage[] = [];
-            for (const msg of rawMessages) {
-                // 跳过 tool 角色的内部消息（工具调用结果）
-                if (msg.role === 'tool') {
-                    continue;
-                }
-
-                // 跳过空内容（纯工具调用 assistant 消息）
-                const content = msg.content || msg.reasoning_content || '';
-                if (!content.trim()) {
-                    continue;
-                }
-
-                // 校验角色有效性
-                const role = (msg.role === 'assistant' || msg.role === 'user' || msg.role === 'system')
-                    ? msg.role : 'system';
-
-                all.push({
-                    id: `hist_${msg.id}`,
-                    role: role as ChatMessage['role'],
-                    content,
-                    timestamp: new Date(msg.created_at),
-                    isStreaming: false,
-                    isError: false,
-                });
+            const raw = await this.fetchHistory(ChatPanel.HISTORY_INITIAL_SIZE);
+            const parsed = this.parseHistory(raw, ChatPanel.HISTORY_INITIAL_SIZE);
+            if (parsed.length === 0) {
+                return 'empty';
             }
 
-            this.allHistoryMessages = all;
-            if (all.length === 0) return false;
+            this.allHistoryMessages = parsed;
+            this.currentHistorySize = ChatPanel.HISTORY_INITIAL_SIZE;
+            // dscli 实际返回 min(total, histsize+2) 条：>= histsize+1 说明窗口外还有更早的消息
+            this.hasMoreInDscli = raw.length >= ChatPanel.HISTORY_INITIAL_SIZE + 1;
 
             // 只展示最后 HISTORY_PAGE_SIZE 条
             const pageSize = ChatPanel.HISTORY_PAGE_SIZE;
-            const startIdx = Math.max(0, all.length - pageSize);
-            this.historyEndIdx = all.length - startIdx; // 已展示的条数
-            const toShow = all.slice(startIdx);
+            const startIdx = Math.max(0, parsed.length - pageSize);
+            this.historyEndIdx = parsed.length - startIdx; // 已展示的条数
+            const toShow = parsed.slice(startIdx);
 
             // 添加历史消息统计提示
-            const infoLine = startIdx > 0
-                ? `📜 已加载 ${toShow.length}/${all.length} 条历史记录（向上滚动查看更多）`
-                : `📜 已加载全部 ${all.length} 条历史记录`;
+            const hasMore = (parsed.length - this.historyEndIdx > 0) || this.hasMoreInDscli;
+            const infoLine = hasMore
+                ? `📜 已加载 ${parsed.length} 条历史记录（向上滚动查看更多）`
+                : `📜 已加载全部 ${parsed.length} 条历史记录`;
 
             const infoMsg: ChatMessage = {
                 id: 'history_info',
@@ -281,68 +278,254 @@ export class ChatPanel {
             }
 
             // 通知前端是否有更多历史可加载
-            this.postMessage('hasMoreHistory', { hasMore: startIdx > 0 });
-
+            this.postMessage('hasMoreHistory', { hasMore });
 
             logger.debug('加载历史记录', {
-                total: all.length,
+                total: parsed.length,
                 displayed: toShow.length,
+                hasMore,
                 cwd: this._cwd,
             });
 
-            return true;
-
+            return 'loaded';
         } catch (error: any) {
-            // 无历史记录或 dscli 版本不支持 --json 时静默忽略
-            logger.debug('加载历史记录跳过（首次使用或旧版 dscli）', {
-                error: error?.message,
-                cwd: this._cwd,
+            // 加载失败绝不能静默忽略 — 用户会误以为历史丢失
+            const msg = error instanceof Error ? error.message : String(error);
+            logger.error('加载历史记录失败', { error: msg, cwd: this._cwd });
+            this.postMessage('addMessage', {
+                role: 'system',
+                content: `⚠️ 历史记录加载失败：${msg}\n\n你的对话数据仍保存在 dscli 数据库中，并未丢失。请稍后重试。`,
+                isStreaming: false,
+                isError: true,
             });
-            return false;
+            return 'error';
         }
+    }
+
+    /** 执行 dscli history list --json，返回原始消息数组（升序：旧→新） */
+    private fetchHistory(histsize: number): Promise<Array<{
+        id: number;
+        role: string;
+        content: string;
+        reasoning_content?: string;
+        created_at: string;
+    }>> {
+        const executablePath = this.configService.getConfig().executablePath;
+        return new Promise((resolve, reject) => {
+            child_process.execFile(
+                executablePath,
+                ['history', 'list', '--json', '--histsize', String(histsize)],
+                {
+                    cwd: this._cwd,
+                    maxBuffer: ChatPanel.HISTORY_MAX_BUFFER,
+                    timeout: ChatPanel.HISTORY_TIMEOUT,
+                },
+                (error, stdout, _stderr) => {
+                    if (error) {
+                        reject(error);
+                        return;
+                    }
+                    try {
+                        resolve(JSON.parse(stdout) as Array<{
+                            id: number;
+                            role: string;
+                            content: string;
+                            reasoning_content?: string;
+                            created_at: string;
+                        }>);
+                    } catch (parseErr) {
+                        reject(parseErr instanceof Error ? parseErr : new Error(String(parseErr)));
+                    }
+                },
+            );
+        });
+    }
+
+    /**
+     * 解析并过滤 dscli 返回的原始消息。
+     * 防御性截断到最近 histsize 条（dscli 实际返回 histsize+2，LIMIT 余量）。
+     */
+    private parseHistory(
+        rawMessages: Array<{
+            id: number;
+            role: string;
+            content: string;
+            reasoning_content?: string;
+            created_at: string;
+        }>,
+        histsize: number,
+    ): ChatMessage[] {
+        const all: ChatMessage[] = [];
+        for (const msg of rawMessages) {
+            // 跳过 tool 角色的内部消息（工具调用结果）
+            if (msg.role === 'tool') {
+                continue;
+            }
+
+            // 跳过空内容（纯工具调用 assistant 消息）
+            const content = msg.content || msg.reasoning_content || '';
+            if (!content.trim()) {
+                continue;
+            }
+
+            // 校验角色有效性
+            const role = (msg.role === 'assistant' || msg.role === 'user' || msg.role === 'system')
+                ? msg.role : 'system';
+
+            all.push({
+                id: `hist_${msg.id}`,
+                role: role as ChatMessage['role'],
+                content,
+                timestamp: new Date(msg.created_at),
+                isStreaming: false,
+                isError: false,
+            });
+        }
+        return all.slice(-histsize);
     }
 
     /**
      * 处理前端 scroll-to-top 请求，加载更早的历史消息。
+     * 优先从内存中已加载的窗口取（每页 HISTORY_PAGE_SIZE 条，无需请求 dscli）；
+     * 内存耗尽时向 dscli 翻倍扩大请求窗口（有界渐进加载，避免大历史一次性拉取）。
      */
-    private handleLoadMoreHistory(): void {
-        const remaining = this.allHistoryMessages.length - this.historyEndIdx;
-        if (remaining <= 0) {
-            this.postMessage('hasMoreHistory', { hasMore: false });
+    private async handleLoadMoreHistory(): Promise<void> {
+        if (this.isLoadingMoreHistory) {
             return;
         }
+        this.isLoadingMoreHistory = true;
+        try {
+            // 1. 内存中还有未展示的已加载消息 → 直接提供
+            const remaining = this.allHistoryMessages.length - this.historyEndIdx;
+            if (remaining > 0) {
+                const pageSize = ChatPanel.HISTORY_PAGE_SIZE;
+                const batchSize = Math.min(pageSize, remaining);
+                const endIdx = this.allHistoryMessages.length - this.historyEndIdx;
+                const startIdx = Math.max(0, endIdx - batchSize);
+                const batch = this.allHistoryMessages.slice(startIdx, endIdx);
+                this.historyEndIdx += batchSize;
 
-        const pageSize = ChatPanel.HISTORY_PAGE_SIZE;
-        const batchSize = Math.min(pageSize, remaining);
-        const endIdx = this.allHistoryMessages.length - this.historyEndIdx;
-        const startIdx = Math.max(0, endIdx - batchSize);
-        const batch = this.allHistoryMessages.slice(startIdx, endIdx);
-        this.historyEndIdx = this.allHistoryMessages.length - startIdx;
+                // 构建要发送的消息列表（chronological order，前端会正确 prepend）
+                const messages = batch.map(msg => ({
+                    id: msg.id,
+                    role: msg.role,
+                    content: msg.content,
+                    timestamp: msg.timestamp.toISOString(),
+                    isStreaming: false,
+                    isError: false,
+                }));
 
-        // 构建要发送的消息列表（chronological order，前端会正确 prepend）
-        const messages = batch.map(msg => ({
-            id: msg.id,
-            role: msg.role,
-            content: msg.content,
-            timestamp: msg.timestamp.toISOString(),
-            isStreaming: false,
-            isError: false,
-        }));
+                // 更新 currentMessages（插入到最前面）
+                this.currentMessages.unshift(...batch);
+                this.postMessage('prependMessages', { messages });
 
-        // 更新 currentMessages（插入到最前面）
-        this.currentMessages.unshift(...batch);
+                const stillHidden = this.allHistoryMessages.length - this.historyEndIdx;
+                this.postMessage('hasMoreHistory', { hasMore: stillHidden > 0 || this.hasMoreInDscli });
+                logger.debug('加载更多历史（内存）', {
+                    batchSize: batch.length,
+                    remaining: stillHidden,
+                    cwd: this._cwd,
+                });
+                return;
+            }
 
-        this.postMessage('prependMessages', { messages });
+            // 2. 内存耗尽 → 扩大窗口重新请求（翻倍，有界）
+            if (this.currentHistorySize >= ChatPanel.HISTORY_MAX_SIZE) {
+                // 已达到窗口上限，停止加载
+                this.postMessage('hasMoreHistory', { hasMore: false });
+                return;
+            }
+            const nextSize = Math.min(this.currentHistorySize * 2, ChatPanel.HISTORY_MAX_SIZE);
+            const raw = await this.fetchHistory(nextSize);
+            const parsed = this.parseHistory(raw, nextSize);
 
-        if (startIdx === 0) {
-            this.postMessage('hasMoreHistory', { hasMore: false });
+            // 合并：新请求是更大窗口，新增部分为更旧的消息（保持升序：旧→新）
+            const existingIds = new Set(this.allHistoryMessages.map(m => m.id));
+            const newOnes = parsed.filter(m => !existingIds.has(m.id));
+            if (newOnes.length > 0) {
+                this.allHistoryMessages = [...newOnes, ...this.allHistoryMessages];
+            }
+            this.currentHistorySize = nextSize;
+            this.hasMoreInDscli = raw.length >= nextSize + 1;
+
+            // 立即展示一页新消息，其余留在内存等下一次滚动
+            let displayed = 0;
+            if (newOnes.length > 0) {
+                const pageSize = ChatPanel.HISTORY_PAGE_SIZE;
+                const batchSize = Math.min(pageSize, newOnes.length);
+                const batch = newOnes.slice(newOnes.length - batchSize);
+                this.historyEndIdx += batchSize;
+                displayed = batch.length;
+
+                const messages = batch.map(msg => ({
+                    id: msg.id,
+                    role: msg.role,
+                    content: msg.content,
+                    timestamp: msg.timestamp.toISOString(),
+                    isStreaming: false,
+                    isError: false,
+                }));
+                this.currentMessages.unshift(...batch);
+                this.postMessage('prependMessages', { messages });
+            }
+
+            const stillHidden = this.allHistoryMessages.length - this.historyEndIdx;
+            this.postMessage('hasMoreHistory', { hasMore: stillHidden > 0 || this.hasMoreInDscli });
+
+            logger.debug('加载更多历史（扩大窗口）', {
+                batchSize: displayed,
+                windowSize: nextSize,
+                stillHidden,
+                cwd: this._cwd,
+            });
+        } catch (error: any) {
+            const msg = error instanceof Error ? error.message : String(error);
+            logger.error('加载更多历史失败', { error: msg, cwd: this._cwd });
+            this.postMessage('addMessage', {
+                role: 'system',
+                content: `⚠️ 加载更多历史失败：${msg}`,
+                isStreaming: false,
+                isError: true,
+            });
+            // 保持 hasMoreHistory 不变，用户可再次滚动重试
+        } finally {
+            this.isLoadingMoreHistory = false;
         }
+    }
 
-        logger.debug('加载更多历史', {
-            batchSize: batch.length,
-            remaining: this.allHistoryMessages.length - this.historyEndIdx,
-            cwd: this._cwd,
-        });
+    /**
+     * 通过 `dscli project list` 查询当前项目分配的维护者名。
+     * 失败时返回空字符串（调用方回退到配置或无名欢迎语）。
+     */
+    private async resolveMaintainerName(): Promise<string> {
+        const executablePath = this.configService.getConfig().executablePath;
+        try {
+            const stdout = await new Promise<string>((resolve, reject) => {
+                child_process.execFile(
+                    executablePath,
+                    ['project', 'list', '--no-color'],
+                    {
+                        cwd: this._cwd,
+                        maxBuffer: 1024 * 1024,
+                        timeout: 10000,
+                    },
+                    (error, stdout, _stderr) => {
+                        if (error) {
+                            reject(error);
+                            return;
+                        }
+                        resolve(stdout);
+                    },
+                );
+            });
+            return parseMaintainerFromProjectList(stdout);
+        } catch (error: any) {
+            logger.debug('获取项目维护者失败，使用配置的 agentName 或无名欢迎语', {
+                error: error?.message,
+                cwd: this._cwd,
+            });
+            return '';
+        }
     }
 
     /**
@@ -611,7 +794,7 @@ export class ChatPanel {
                             await vscode.commands.executeCommand('dscli.listChats');
                             break;
                         case 'loadMoreHistory':
-                            this.handleLoadMoreHistory();
+                            await this.handleLoadMoreHistory();
                             break;
                     }
                 } catch (err) {

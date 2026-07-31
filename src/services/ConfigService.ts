@@ -20,7 +20,7 @@ export class ConfigService {
         return {
             executablePath: config.get<string>('executablePath') || 'dscli',
             model: config.get<string>('model') || 'deepseek-v4-flash',
-            agentName: config.get<string>('agentName') || 'Galileo',
+            agentName: config.get<string>('agentName') || '',
             streaming: config.get<boolean>('streaming') ?? true,
         };
     }

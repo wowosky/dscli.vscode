@@ -108,8 +108,8 @@
         },
         "dscli.agentName": {
           "type": "string",
-          "default": "Galileo",
-          "description": "AI 助手的名字 — 在欢迎消息中显示。如 'Galileo'、'DeepSeek' 等"
+          "default": "",
+          "description": "AI 助手的名字 — 覆盖项目分配的维护者名（欢迎消息中使用）。留空时自动使用 dscli project list 中的项目维护者名"
         },
         "dscli.streaming": {
           "type": "boolean",
