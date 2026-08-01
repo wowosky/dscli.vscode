@@ -9,10 +9,12 @@ export interface Config {
 }
 
 export class ConfigService {
-    private config: Config;
+    // 不缓存配置 —— 每次 getConfig() 实时从 VS Code 设置读取，
+    // 确保用户修改设置后立即生效，无需 Reload Window。
+    // vscode.workspace.getConfiguration() 是轻量调用，性能开销可忽略。
 
-    constructor() {
-        this.config = this.loadConfig();
+    async initialize(): Promise<void> {
+        logger.info('ConfigService 初始化');
     }
 
     private loadConfig(): Config {
@@ -25,12 +27,8 @@ export class ConfigService {
         };
     }
 
-    async initialize(): Promise<void> {
-        logger.info('ConfigService 初始化');
-    }
-
     getConfig(): Config {
-        return { ...this.config };
+        return { ...this.loadConfig() };
     }
 
     async dispose(): Promise<void> {
