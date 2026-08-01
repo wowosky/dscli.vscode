@@ -17,7 +17,7 @@
 
 import * as vscode from 'vscode';
 import * as fs from 'fs';
-import { ChatPanel, parseMaintainerFromProjectList } from '../ui/ChatPanel';
+import { ChatPanel, parseMaintainerFromProjectList, parseMaintainerFromProjectListJson } from '../ui/ChatPanel';
 import { ProcessService } from '../services/ProcessService';
 import { ConfigService } from '../services/ConfigService';
 import { SecretService } from '../services/SecretService';
@@ -676,31 +676,34 @@ describe('ChatPanel', () => {
 });
   describe('welcome message (方案 D)', () => {
     const mockExecFile = child_process.execFile as unknown as jest.Mock;
-    // dscli project list 输出（维护者格式：中文名(EnglishName, ID)），当前项目带 → 标记
-    const projectListWithMaintainer = [
+    // dscli project list --json 输出（PR #18+，is_current 标记当前项目）
+    const projectListJson = JSON.stringify([
+      { id: 1, project_path: '/tmp/other', maintainer_cn: '法拉第', maintainer_en: 'Faraday', maintainer_id: 16, created_at: '2026-06-14T07:05:58Z', is_current: false },
+      { id: 6, project_path: '/tmp/my-project', maintainer_cn: '伽利略', maintainer_en: 'Galileo', maintainer_id: 14, created_at: '2026-06-27T02:44:48Z', is_current: true },
+    ]);
+    // 文本表格输出（旧版 dscli 回退路径）
+    const projectListText = [
       'ID    Project      Maintainer        Created At',
       '1     ~/other      法拉第(Faraday, 16)  2026-06-14 15:05:58',
       '6 →   ~/my-project 伽利略(Galileo, 14)  2026-06-27 10:44:48',
     ].join('\n');
 
-    let execCall = 0;
-
     beforeEach(() => {
       jest.useFakeTimers();
       mockExecFile.mockReset();
-      execCall = 0;
       // 重置 config mock（jest.clearAllMocks 不会清除 mockReturnValue，防止上一个测试泄漏）
       (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
         get: jest.fn(),
         update: jest.fn(),
       });
-      // 默认 mock：无历史 → 显示欢迎消息；project list → 有维护者
-      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
-        execCall++;
-        if (execCall === 1) {
+      // 默认 mock：history → 空；project list --json → 有维护者
+      mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: any, cb: Function) => {
+        if (args[0] === 'history') {
           cb(null, JSON.stringify([]), '');
+        } else if (args.includes('--json')) {
+          cb(null, projectListJson, '');
         } else {
-          cb(null, projectListWithMaintainer, '');
+          cb(null, projectListText, '');
         }
         return { unref: jest.fn() };
       });
@@ -739,6 +742,9 @@ describe('ChatPanel', () => {
       expect(content).toContain('当前在项目');
       // 有 API key → 不应有设置提示
       expect(content).not.toContain('API Key');
+      // project list 使用 --json 输出（dscli PR #18+）
+      const projectCalls = mockExecFile.mock.calls.filter((c: any[]) => c[1][0] === 'project');
+      expect(projectCalls[0][1]).toEqual(['project', 'list', '--json', '--no-color']);
     });
 
     it('should show API key hint when no API key set', async () => {
@@ -780,12 +786,16 @@ describe('ChatPanel', () => {
     });
 
     it('should greet without a name when no maintainer is found', async () => {
-      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
-        execCall++;
-        if (execCall === 1) {
+      mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: any, cb: Function) => {
+        if (args[0] === 'history') {
           cb(null, JSON.stringify([]), '');
+        } else if (args.includes('--json')) {
+          // project list --json：当前项目没有维护者
+          cb(null, JSON.stringify([
+            { id: 6, project_path: '/tmp/my-project', maintainer_cn: '', maintainer_en: '', maintainer_id: 0, created_at: '2026-06-27T02:44:48Z', is_current: true },
+          ]), '');
         } else {
-          // project list：当前项目行没有维护者
+          // 文本回退路径：当前项目行没有维护者
           cb(null, 'ID    Project      Maintainer   Created At\n6 →   ~/my-project              2026-06-27\n', '');
         }
         return { unref: jest.fn() };
@@ -802,6 +812,58 @@ describe('ChatPanel', () => {
       expect(content).not.toContain('我是 **');
     });
 
+    it('should fall back to text parsing when dscli does not support --json (old binary)', async () => {
+      mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: any, cb: Function) => {
+        if (args[0] === 'history') {
+          cb(null, JSON.stringify([]), '');
+        } else if (args.includes('--json')) {
+          // 旧版 dscli 不认识 --json flag → 命令失败
+          cb(new Error('unknown flag: --json'), '', '');
+        } else {
+          cb(null, projectListText, '');
+        }
+        return { unref: jest.fn() };
+      });
+
+      const panel = createPanel('/tmp/my-project', 'test-api-key');
+      panel.show();
+
+      jest.advanceTimersByTime(200);
+      await flushWelcomeAsync();
+
+      const content = welcomeMessages()[0][0].content as string;
+      expect(content).toContain('伽利略');
+      // 验证回退：先 --json，失败后走文本模式
+      const projectCalls = mockExecFile.mock.calls.filter((c: any[]) => c[1][0] === 'project');
+      expect(projectCalls).toHaveLength(2);
+      expect(projectCalls[0][1]).toEqual(['project', 'list', '--json', '--no-color']);
+      expect(projectCalls[1][1]).toEqual(['project', 'list', '--no-color']);
+    });
+
+    it('should parse text table directly when --json returns non-JSON output', async () => {
+      mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: any, cb: Function) => {
+        if (args[0] === 'history') {
+          cb(null, JSON.stringify([]), '');
+        } else {
+          // 旧版 dscli 忽略未知 flag 仍输出文本表格 → 复用本次输出解析，不重复执行
+          cb(null, projectListText, '');
+        }
+        return { unref: jest.fn() };
+      });
+
+      const panel = createPanel('/tmp/my-project', 'test-api-key');
+      panel.show();
+
+      jest.advanceTimersByTime(200);
+      await flushWelcomeAsync();
+
+      const content = welcomeMessages()[0][0].content as string;
+      expect(content).toContain('伽利略');
+      // 只执行一次 project list（--json），非 JSON 输出直接复用解析
+      const projectCalls = mockExecFile.mock.calls.filter((c: any[]) => c[1][0] === 'project');
+      expect(projectCalls).toHaveLength(1);
+      expect(projectCalls[0][1]).toEqual(['project', 'list', '--json', '--no-color']);
+    });
     it('should NOT send welcome message when history exists', async () => {
       mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
         cb(null, JSON.stringify([
@@ -848,5 +910,58 @@ describe('ChatPanel', () => {
 
     it('should return empty string for empty output', () => {
       expect(parseMaintainerFromProjectList('')).toBe('');
+    });
+  });
+
+  describe('parseMaintainerFromProjectListJson', () => {
+    it('should extract Chinese maintainer name of the current project from JSON output', () => {
+      const json = JSON.stringify([
+        { id: 1, project_path: '/tmp/other', maintainer_cn: '法拉第', maintainer_en: 'Faraday', maintainer_id: 16, created_at: '2026-06-14T07:05:58Z', is_current: false },
+        { id: 6, project_path: '/tmp/my-project', maintainer_cn: '伽利略', maintainer_en: 'Galileo', maintainer_id: 14, created_at: '2026-06-27T02:44:48Z', is_current: true },
+      ]);
+      expect(parseMaintainerFromProjectListJson(json)).toBe('伽利略');
+    });
+
+    it('should fall back to English name when Chinese name is absent', () => {
+      const json = JSON.stringify([
+        { id: 6, project_path: '/tmp/my-project', maintainer_cn: '', maintainer_en: 'Galileo', maintainer_id: 14, created_at: '2026-06-27T02:44:48Z', is_current: true },
+      ]);
+      expect(parseMaintainerFromProjectListJson(json)).toBe('Galileo');
+    });
+
+    it('should return empty string when current project has no maintainer', () => {
+      const json = JSON.stringify([
+        { id: 6, project_path: '/tmp/my-project', maintainer_cn: '', maintainer_en: '', maintainer_id: 0, created_at: '2026-06-27T02:44:48Z', is_current: true },
+      ]);
+      expect(parseMaintainerFromProjectListJson(json)).toBe('');
+    });
+
+    it('should return empty string when no entry is marked current', () => {
+      const json = JSON.stringify([
+        { id: 1, project_path: '/tmp/other', maintainer_cn: '法拉第', maintainer_en: 'Faraday', maintainer_id: 16, created_at: '2026-06-14T07:05:58Z', is_current: false },
+      ]);
+      expect(parseMaintainerFromProjectListJson(json)).toBe('');
+    });
+
+    it('should return empty string for invalid, empty or non-array output', () => {
+      expect(parseMaintainerFromProjectListJson('')).toBe('');
+      expect(parseMaintainerFromProjectListJson('not json at all')).toBe('');
+      expect(parseMaintainerFromProjectListJson('{"id":1}')).toBe('');
+      expect(parseMaintainerFromProjectListJson('[]')).toBe('');
+    });
+
+    it('should return empty string when closing bracket precedes the array start', () => {
+      expect(parseMaintainerFromProjectListJson('] [{"id":1}')).toBe('');
+    });
+
+    it('should return empty string when array content is malformed JSON', () => {
+      expect(parseMaintainerFromProjectListJson('[{"a": }]')).toBe('');
+    });
+    it('should parse JSON even when output has leading noise lines', () => {
+      const noise = '2026-08-01 11:11:30 [WARN] mcphub: failed to connect\n'
+        + JSON.stringify([
+          { id: 6, project_path: '/tmp/my-project', maintainer_cn: '伽利略', maintainer_en: 'Galileo', maintainer_id: 14, created_at: '2026-06-27T02:44:48Z', is_current: true },
+        ]);
+      expect(parseMaintainerFromProjectListJson(noise)).toBe('伽利略');
     });
   });
