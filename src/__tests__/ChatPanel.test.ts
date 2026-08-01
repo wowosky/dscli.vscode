@@ -17,7 +17,7 @@
 
 import * as vscode from 'vscode';
 import * as fs from 'fs';
-import { ChatPanel } from '../ui/ChatPanel';
+import { ChatPanel, parseMaintainerFromProjectList } from '../ui/ChatPanel';
 import { ProcessService } from '../services/ProcessService';
 import { ConfigService } from '../services/ConfigService';
 import { SecretService } from '../services/SecretService';
@@ -299,6 +299,18 @@ describe('ChatPanel', () => {
       }));
     }
 
+    /** 获取 webview 消息处理器（setupMessageHandler 注册的回调） */
+    function getMessageHandler(): (msg: any) => Promise<void> {
+      const onDidReceiveMessageMock = mockWebviewPanel.webview.onDidReceiveMessage as jest.Mock;
+      return onDidReceiveMessageMock.mock.calls[0][0];
+    }
+
+    async function flushMicrotasks(times = 10): Promise<void> {
+      for (let i = 0; i < times; i++) {
+        await Promise.resolve();
+      }
+    }
+
     beforeEach(() => {
       jest.useFakeTimers();
       mockExecFile.mockReset();
@@ -319,8 +331,7 @@ describe('ChatPanel', () => {
 
       // 触发 show() 内部的 setTimeout(200ms)
       jest.advanceTimersByTime(200);
-      // 等待微任务（loadHistoryFromDscli 中的 Promise.resolve）
-      await Promise.resolve();
+      await flushMicrotasks();
 
       // 应该有 hasMoreHistory: false
       expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith(
@@ -328,7 +339,8 @@ describe('ChatPanel', () => {
       );
     });
 
-    it('should send hasMoreHistory=true when total > pageSize', async () => {
+    it('should send hasMoreHistory=true when hidden messages remain in loaded window', async () => {
+      // 25 条全部加载（< 初始窗口 50），展示 20 条，仍有 5 条未展示
       mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
         cb(null, JSON.stringify(makeHistoryItems(25)), '');
         return { unref: jest.fn() };
@@ -338,7 +350,7 @@ describe('ChatPanel', () => {
       panel.show();
 
       jest.advanceTimersByTime(200);
-      await Promise.resolve();
+      await flushMicrotasks();
 
       // 有更多历史可加载
       expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith(
@@ -356,7 +368,7 @@ describe('ChatPanel', () => {
       panel.show();
 
       jest.advanceTimersByTime(200);
-      await Promise.resolve();
+      await flushMicrotasks();
 
       // 无历史时不应发送 hasMoreHistory
       const calls = (mockWebviewPanel.webview.postMessage as jest.Mock).mock.calls;
@@ -364,7 +376,7 @@ describe('ChatPanel', () => {
       expect(hasMoreCalls).toHaveLength(0);
     });
 
-    it('should pass --histsize 100000 to dscli history list', async () => {
+    it('should pass --histsize 50 (bounded initial window) to dscli history list', async () => {
       mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: any, cb: Function) => {
         cb(null, JSON.stringify(makeHistoryItems(5)), '');
         return { unref: jest.fn() };
@@ -374,19 +386,38 @@ describe('ChatPanel', () => {
       panel.show();
 
       jest.advanceTimersByTime(200);
-      await Promise.resolve();
+      await flushMicrotasks();
 
-      // 验证 CLI 参数包含 --histsize
+      // 验证 CLI 参数包含 --histsize 且为有界初始窗口 50
       expect(mockExecFile).toHaveBeenCalled();
       const callArgs = mockExecFile.mock.calls[0][1] as string[];
       expect(callArgs).toContain('--histsize');
       const histsizeIdx = callArgs.indexOf('--histsize');
-      expect(parseInt(callArgs[histsizeIdx + 1], 10)).toBeGreaterThanOrEqual(100000);
+      expect(parseInt(callArgs[histsizeIdx + 1], 10)).toBe(50);
     });
 
-    it('should load ALL history even when dscli default limit (32) would be insufficient', async () => {
-      // 模拟 200 条历史（远超默认 histsize=32），确认能全部加载进内存
-      mockExecFile.mockImplementation((_cmd: string, args: string[], _opts: any, cb: Function) => {
+    it('should request a large maxBuffer so big histories do not overflow', async () => {
+      let capturedOpts: any = null;
+      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
+        capturedOpts = _opts;
+        cb(null, JSON.stringify(makeHistoryItems(10)), '');
+        return { unref: jest.fn() };
+      });
+
+      const panel = createPanel();
+      panel.show();
+
+      jest.advanceTimersByTime(200);
+      await flushMicrotasks();
+
+      // maxBuffer 需要远超历史窗口的容量（>= 200MB）
+      expect(capturedOpts).not.toBeNull();
+      expect(capturedOpts.maxBuffer).toBeGreaterThanOrEqual(200 * 1024 * 1024);
+    });
+
+    it('should load a bounded recent window and report hasMore when more history exists', async () => {
+      // 超过初始窗口（50）：只加载最近 50 条，hasMore=true
+      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
         cb(null, JSON.stringify(makeHistoryItems(200)), '');
         return { unref: jest.fn() };
       });
@@ -395,14 +426,112 @@ describe('ChatPanel', () => {
       panel.show();
 
       jest.advanceTimersByTime(200);
-      await Promise.resolve();
+      await flushMicrotasks();
 
-      // 检查 postMessage 确认 hasMoreHistory: true（因为 200 > HISTORY_PAGE_SIZE=20）
+      // 检查 postMessage 确认 hasMoreHistory: true（历史超过已加载窗口）
       expect(mockWebviewPanel.webview.postMessage).toHaveBeenCalledWith(
         expect.objectContaining({ command: 'hasMoreHistory', hasMore: true }),
       );
     });
+
+    it('should show a visible error message when history loading fails (no silent failure)', async () => {
+      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
+        const err = new Error('ERR_CHILD_PROCESS_STDIO_MAXBUFFER: stdout maxBuffer length exceeded');
+        (err as any).code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+        cb(err, '', '');
+        return { unref: jest.fn() };
+      });
+
+      const panel = createPanel();
+      panel.show();
+
+      jest.advanceTimersByTime(200);
+      await flushMicrotasks();
+
+      const calls = (mockWebviewPanel.webview.postMessage as jest.Mock).mock.calls;
+      // 必须显示错误消息（不能静默忽略）
+      const errorMsgs = calls.filter((c: any[]) =>
+        c[0]?.command === 'addMessage' && String(c[0]?.content ?? '').includes('历史记录加载失败'));
+      expect(errorMsgs.length).toBeGreaterThanOrEqual(1);
+      expect(errorMsgs[0][0].isError).toBe(true);
+      // 失败时不能显示欢迎消息（避免用户误以为历史丢失/是全新对话）
+      const welcomeMsgs = calls.filter((c: any[]) =>
+        c[0]?.command === 'addMessage' && String(c[0]?.content ?? '').includes('👋'));
+      expect(welcomeMsgs).toHaveLength(0);
+    });
+
+    it('should serve hidden messages from memory on loadMore without refetch', async () => {
+      // 25 条全部加载，展示 20 条 → 内存中还有 5 条
+      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
+        cb(null, JSON.stringify(makeHistoryItems(25)), '');
+        return { unref: jest.fn() };
+      });
+
+      const panel = createPanel();
+      panel.show();
+
+      jest.advanceTimersByTime(200);
+      await flushMicrotasks();
+
+      const handler = getMessageHandler();
+      await handler({ command: 'loadMoreHistory' });
+      await flushMicrotasks();
+
+      // 未触发新的 dscli 调用（内存直接提供）
+      expect(mockExecFile).toHaveBeenCalledTimes(1);
+      const calls = (mockWebviewPanel.webview.postMessage as jest.Mock).mock.calls;
+      const prependCalls = calls.filter((c: any[]) => c[0]?.command === 'prependMessages');
+      expect(prependCalls).toHaveLength(1);
+      expect((prependCalls[0][0].messages as any[])).toHaveLength(5);
+      expect(panel.getMessages().filter(m => m.id !== 'history_info')).toHaveLength(25);
+      // 全部展示完毕 → hasMoreHistory=false
+      const hasMoreCalls = calls.filter((c: any[]) => c[0]?.command === 'hasMoreHistory');
+      expect(hasMoreCalls[hasMoreCalls.length - 1][0]).toEqual(
+        expect.objectContaining({ command: 'hasMoreHistory', hasMore: false }),
+      );
+    });
+
+    it('should refetch with doubled histsize when memory is exhausted', async () => {
+      // 第 1 次：50 条（窗口满）→ 展示 20，隐藏 30；第 2 次：100 条
+      let call = 0;
+      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
+        call++;
+        cb(null, JSON.stringify(makeHistoryItems(call === 1 ? 50 : 100)), '');
+        return { unref: jest.fn() };
+      });
+
+      const panel = createPanel();
+      panel.show();
+
+      jest.advanceTimersByTime(200);
+      await flushMicrotasks();
+
+      const handler = getMessageHandler();
+      // 内存中还有 30 条 → 两次从内存取（20 + 10）
+      await handler({ command: 'loadMoreHistory' });
+      await flushMicrotasks();
+      await handler({ command: 'loadMoreHistory' });
+      await flushMicrotasks();
+      // 内存耗尽 → 触发 refetch（histsize 翻倍为 100）
+      await handler({ command: 'loadMoreHistory' });
+      await flushMicrotasks();
+
+      expect(mockExecFile).toHaveBeenCalledTimes(2);
+      const refetchArgs = mockExecFile.mock.calls[1][1] as string[];
+      const histsizeIdx = refetchArgs.indexOf('--histsize');
+      expect(parseInt(refetchArgs[histsizeIdx + 1], 10)).toBe(100);
+
+      const calls = (mockWebviewPanel.webview.postMessage as jest.Mock).mock.calls;
+      const prependCalls = calls.filter((c: any[]) => c[0]?.command === 'prependMessages');
+      expect(prependCalls).toHaveLength(3);
+      expect((prependCalls[0][0].messages as any[])).toHaveLength(20);
+      expect((prependCalls[1][0].messages as any[])).toHaveLength(10);
+      expect((prependCalls[2][0].messages as any[])).toHaveLength(20);
+      // 展示总数（不含 info 消息）：20（初始）+ 20 + 10 + 20 = 70
+      expect(panel.getMessages().filter(m => m.id !== 'history_info')).toHaveLength(70);
+    });
   });
+
 
   // -----------------------------------------------------------------------
   // 新增：streaming mode 测试
@@ -547,13 +676,32 @@ describe('ChatPanel', () => {
 });
   describe('welcome message (方案 D)', () => {
     const mockExecFile = child_process.execFile as unknown as jest.Mock;
+    // dscli project list 输出（维护者格式：中文名(EnglishName, ID)），当前项目带 → 标记
+    const projectListWithMaintainer = [
+      'ID    Project      Maintainer        Created At',
+      '1     ~/other      法拉第(Faraday, 16)  2026-06-14 15:05:58',
+      '6 →   ~/my-project 伽利略(Galileo, 14)  2026-06-27 10:44:48',
+    ].join('\n');
+
+    let execCall = 0;
 
     beforeEach(() => {
       jest.useFakeTimers();
       mockExecFile.mockReset();
-      // 默认 mock：无历史 → 显示欢迎消息
+      execCall = 0;
+      // 重置 config mock（jest.clearAllMocks 不会清除 mockReturnValue，防止上一个测试泄漏）
+      (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
+        get: jest.fn(),
+        update: jest.fn(),
+      });
+      // 默认 mock：无历史 → 显示欢迎消息；project list → 有维护者
       mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
-        cb(null, JSON.stringify([]), '');
+        execCall++;
+        if (execCall === 1) {
+          cb(null, JSON.stringify([]), '');
+        } else {
+          cb(null, projectListWithMaintainer, '');
+        }
         return { unref: jest.fn() };
       });
     });
@@ -562,25 +710,30 @@ describe('ChatPanel', () => {
       jest.useRealTimers();
     });
 
-    it('should greet with agent name and project name when no history and has API key', async () => {
+    async function flushWelcomeAsync(): Promise<void> {
+      for (let i = 0; i < 20; i++) {
+        await Promise.resolve();
+      }
+    }
+
+    function welcomeMessages(): any[] {
+      const calls = (mockWebviewPanel.webview.postMessage as jest.Mock).mock.calls;
+      return calls.filter((c: any[]) =>
+        c[0]?.command === 'addMessage' && c[0]?.role === 'system');
+    }
+
+    it('should greet with project maintainer name and project name when no history and has API key', async () => {
       const panel = createPanel('/tmp/my-project', 'test-api-key');
       panel.show();
 
       jest.advanceTimersByTime(200);
-      for (let i = 0; i < 10; i++) {
-        await Promise.resolve();
-      }
+      await flushWelcomeAsync();
 
-      const calls = (mockWebviewPanel.webview.postMessage as jest.Mock).mock.calls;
-      const welcomeCalls = calls.filter((c: any[]) =>
-        c[0]?.command === 'addMessage' && c[0]?.role === 'system'
-      );
-      expect(welcomeCalls.length).toBeGreaterThanOrEqual(1);
-
-      const content = welcomeCalls[0][0].content as string;
-      // 方案 D: 👋 你好！我是 {agentName}，你的 AI 搭档 🤝
-      //         当前在项目 {projectName} 工作
-      expect(content).toContain('Galileo');        // agent name (default)
+      const welcomes = welcomeMessages();
+      expect(welcomes.length).toBeGreaterThanOrEqual(1);
+      const content = welcomes[0][0].content as string;
+      // 名字来自项目维护者（dscli project list），不再硬编码 'Galileo'
+      expect(content).toContain('伽利略');
       expect(content).toContain('AI 搭档');
       expect(content).toContain('my-project');     // project name
       expect(content).toContain('当前在项目');
@@ -593,22 +746,60 @@ describe('ChatPanel', () => {
       panel.show();
 
       jest.advanceTimersByTime(200);
-      for (let i = 0; i < 10; i++) {
-        await Promise.resolve();
-      }
+      await flushWelcomeAsync();
 
-      const calls = (mockWebviewPanel.webview.postMessage as jest.Mock).mock.calls;
-      const welcomeCalls = calls.filter((c: any[]) =>
-        c[0]?.command === 'addMessage' && c[0]?.role === 'system'
-      );
-      expect(welcomeCalls.length).toBeGreaterThanOrEqual(1);
-
-      const content = welcomeCalls[0][0].content as string;
-      expect(content).toContain('Galileo');        // agent name
+      const content = welcomeMessages()[0][0].content as string;
+      expect(content).toContain('伽利略');
       expect(content).toContain('AI 搭档');
       expect(content).toContain('my-project');     // project name
       expect(content).toContain('API Key');         // has hint
       expect(content).toContain('Cmd+Shift+P');
+    });
+
+    it('should use config agentName as override over project maintainer', async () => {
+      const mockGet = jest.fn((key: string) => {
+        if (key === 'agentName') return 'DeepSeek';
+        return undefined;
+      });
+      (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
+        get: mockGet,
+        update: jest.fn(),
+      });
+
+      const panel = createPanel('/tmp/my-project', 'test-api-key');
+      panel.show();
+
+      jest.advanceTimersByTime(200);
+      await flushWelcomeAsync();
+
+      const content = welcomeMessages()[0][0].content as string;
+      expect(content).toContain('**DeepSeek**');
+      expect(content).not.toContain('伽利略');
+      // 配置了名字 → 不再调用 project list（execFile 只被 history 调用一次）
+      expect(mockExecFile).toHaveBeenCalledTimes(1);
+    });
+
+    it('should greet without a name when no maintainer is found', async () => {
+      mockExecFile.mockImplementation((_cmd: string, _args: string[], _opts: any, cb: Function) => {
+        execCall++;
+        if (execCall === 1) {
+          cb(null, JSON.stringify([]), '');
+        } else {
+          // project list：当前项目行没有维护者
+          cb(null, 'ID    Project      Maintainer   Created At\n6 →   ~/my-project              2026-06-27\n', '');
+        }
+        return { unref: jest.fn() };
+      });
+
+      const panel = createPanel('/tmp/my-project', 'test-api-key');
+      panel.show();
+
+      jest.advanceTimersByTime(200);
+      await flushWelcomeAsync();
+
+      const content = welcomeMessages()[0][0].content as string;
+      expect(content).toContain('你的 AI 搭档');
+      expect(content).not.toContain('我是 **');
     });
 
     it('should NOT send welcome message when history exists', async () => {
@@ -623,14 +814,39 @@ describe('ChatPanel', () => {
       panel.show();
 
       jest.advanceTimersByTime(200);
-      await Promise.resolve();
+      await flushWelcomeAsync();
 
       const calls = (mockWebviewPanel.webview.postMessage as jest.Mock).mock.calls;
       const welcomeCalls = calls.filter((c: any[]) =>
         c[0]?.command === 'addMessage'
         && typeof c[0]?.content === 'string'
-        && (c[0].content as string).startsWith('👋')
-      );
+        && (c[0].content as string).startsWith('👋'));
       expect(welcomeCalls).toHaveLength(0);
+    });
+  });
+
+  describe('parseMaintainerFromProjectList', () => {
+    it('should extract Chinese maintainer name from the arrow-marked project line', () => {
+      const out = 'ID    Project      Maintainer        Created At\n6 →   ~/repo 伽利略(Galileo, 14)  2026-06-27\n';
+      expect(parseMaintainerFromProjectList(out)).toBe('伽利略');
+    });
+
+    it('should fall back to English name when Chinese name is absent', () => {
+      const out = '6 →   ~/repo (Galileo, 14)  2026-06-27\n';
+      expect(parseMaintainerFromProjectList(out)).toBe('Galileo');
+    });
+
+    it('should return empty string when current project has no maintainer', () => {
+      const out = 'ID    Project      Maintainer   Created At\n6 →   ~/repo              2026-06-27\n';
+      expect(parseMaintainerFromProjectList(out)).toBe('');
+    });
+
+    it('should return empty string when no arrow line found', () => {
+      const out = '1     ~/other  法拉第(Faraday, 16)  2026-06-14\n';
+      expect(parseMaintainerFromProjectList(out)).toBe('');
+    });
+
+    it('should return empty string for empty output', () => {
+      expect(parseMaintainerFromProjectList('')).toBe('');
     });
   });
