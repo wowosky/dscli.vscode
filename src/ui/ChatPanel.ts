@@ -53,6 +53,36 @@ export function parseMaintainerFromProjectList(stdout: string): string {
     return cn ? cn[1] : last[1];
 }
 
+/**
+ * 从 `dscli project list --json` 输出中解析当前项目（is_current: true）的维护者名。
+ * 字段：maintainer_cn / maintainer_en；无当前项目或无维护者时返回空字符串。
+ * 防御性处理：容忍输出中混入的日志噪声行（如 mcphub WARN）——
+ * 数组起点用 `[` 后跟空白/`{`/`"`/`[`/数字 判定，避免误匹配 `[WARN]` 这类日志标签。
+ */
+export function parseMaintainerFromProjectListJson(jsonText: string): string {
+    const startMatch = jsonText.search(/\[\s*[{["\d-]/);
+    if (startMatch === -1) {
+        return '';
+    }
+    const end = jsonText.lastIndexOf(']');
+    if (end === -1 || end <= startMatch) {
+        return '';
+    }
+    let entries: Array<Record<string, unknown>>;
+    try {
+        entries = JSON.parse(jsonText.slice(startMatch, end + 1));
+    } catch {
+        return '';
+    }
+    const current = entries.find(e => e && e.is_current === true);
+    if (!current) {
+        return '';
+    }
+    const cn = typeof current.maintainer_cn === 'string' ? current.maintainer_cn : '';
+    const en = typeof current.maintainer_en === 'string' ? current.maintainer_en : '';
+    return (cn || en).trim();
+}
+
 // ---------------------------------------------------------------------------
 export class ChatPanel {
     // 历史消息 UI 每页展示条数
@@ -495,30 +525,33 @@ export class ChatPanel {
 
     /**
      * 通过 `dscli project list` 查询当前项目分配的维护者名。
-     * 失败时返回空字符串（调用方回退到配置或无名欢迎语）。
+     * 优先使用 --json（dscli PR #18+，机器可读，is_current 标记当前项目）。
+     * 兼容旧版 dscli：
+     *   - 不识别 --json flag → 命令失败 → 回退重新以文本模式执行
+     *   - 忽略未知 flag 仍输出文本表格 → 直接复用本次输出解析，避免重复执行
+     * 全部失败时返回空字符串（调用方回退到配置或无名欢迎语）。
      */
     private async resolveMaintainerName(): Promise<string> {
         const executablePath = this.configService.getConfig().executablePath;
+        // 新路径：--json 输出
         try {
-            const stdout = await new Promise<string>((resolve, reject) => {
-                child_process.execFile(
-                    executablePath,
-                    ['project', 'list', '--no-color'],
-                    {
-                        cwd: this._cwd,
-                        maxBuffer: 1024 * 1024,
-                        timeout: 10000,
-                    },
-                    (error, stdout, _stderr) => {
-                        if (error) {
-                            reject(error);
-                            return;
-                        }
-                        resolve(stdout);
-                    },
-                );
+            const jsonOut = await this.runProjectList(executablePath, ['--json', '--no-color']);
+            if (jsonOut.trimStart().startsWith('[')) {
+                return parseMaintainerFromProjectListJson(jsonOut);
+            }
+            // 旧版 dscli 忽略未知 flag 仍输出文本表格 → 直接解析本次输出
+            logger.debug('--json 输出非 JSON，按文本表格解析', { cwd: this._cwd });
+            return parseMaintainerFromProjectList(jsonOut);
+        } catch (error: any) {
+            logger.debug('--json 模式不可用（旧版 dscli），回退文本解析', {
+                error: error?.message,
+                cwd: this._cwd,
             });
-            return parseMaintainerFromProjectList(stdout);
+        }
+        // 回退路径：重新以文本模式执行
+        try {
+            const textOut = await this.runProjectList(executablePath, ['--no-color']);
+            return parseMaintainerFromProjectList(textOut);
         } catch (error: any) {
             logger.debug('获取项目维护者失败，使用配置的 agentName 或无名欢迎语', {
                 error: error?.message,
@@ -526,6 +559,31 @@ export class ChatPanel {
             });
             return '';
         }
+    }
+
+    /**
+     * 运行 `dscli project list` 并返回 stdout。
+     * @param extraArgs 追加到 `project list` 之后的参数（如 --json）
+     */
+    private runProjectList(executablePath: string, extraArgs: string[]): Promise<string> {
+        return new Promise<string>((resolve, reject) => {
+            child_process.execFile(
+                executablePath,
+                ['project', 'list', ...extraArgs],
+                {
+                    cwd: this._cwd,
+                    maxBuffer: 1024 * 1024,
+                    timeout: 10000,
+                },
+                (error, stdout, _stderr) => {
+                    if (error) {
+                        reject(error);
+                        return;
+                    }
+                    resolve(stdout);
+                },
+            );
+        });
     }
 
     /**
