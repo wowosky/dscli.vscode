@@ -57,6 +57,11 @@
         "category": "dscli"
       },
       {
+        "command": "dscli.sendContext",
+        "title": "发送代码上下文到聊天面板",
+        "category": "dscli"
+      },
+      {
         "command": "dscli.setApiKey",
         "title": "Set API Key",
         "category": "dscli"
@@ -92,6 +97,14 @@
         }
       ]
     },
+    "keybindings": [
+      {
+        "command": "dscli.sendContext",
+        "key": "alt+l",
+        "mac": "alt+l",
+        "when": "editorTextFocus && !editorReadonly"
+      }
+    ],
     "configuration": {
       "title": "dscli",
       "properties": {
